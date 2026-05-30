@@ -1,0 +1,79 @@
+import { useState } from "react";
+
+const EXAMPLES = [
+  "Congratulations! You've WON a FREE prize worth £500. Call now or reply WIN.",
+  "Hey, are you coming to dinner tonight? Let me know!",
+  "URGENT: Your account has been compromised. Click here to verify: http://fake.com",
+  "Ok, I'll be home around 7. Can you pick up some milk on the way?",
+];
+
+export default function PredictForm({ onPredict, loading }) {
+  const [message, setMessage] = useState("");
+  const maxChars = 500;
+
+  const handleSubmit = () => {
+    if (message.trim()) onPredict(message.trim());
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === "Enter" && e.ctrlKey) handleSubmit();
+  };
+
+  return (
+    <div className="bg-white rounded-2xl shadow p-6 space-y-4">
+      <h2 className="text-lg font-semibold text-gray-800">
+        📩 Ingresa un mensaje SMS
+      </h2>
+
+      <textarea
+        value={message}
+        onChange={e => setMessage(e.target.value.slice(0, maxChars))}
+        onKeyDown={handleKeyDown}
+        placeholder="Escribe o pega un mensaje SMS aquí..."
+        rows={4}
+        className="w-full border border-gray-200 rounded-xl px-4 py-3 text-sm
+                   resize-none focus:outline-none focus:ring-2 focus:ring-blue-400
+                   transition"
+      />
+
+      <div className="flex items-center justify-between text-xs text-gray-400">
+        <span>{message.length}/{maxChars} caracteres</span>
+        <span>Ctrl+Enter para clasificar</span>
+      </div>
+
+      {/* Ejemplos rápidos */}
+      <div>
+        <p className="text-xs text-gray-400 mb-2">Ejemplos rápidos:</p>
+        <div className="flex flex-wrap gap-2">
+          {EXAMPLES.map((ex, i) => (
+            <button
+              key={i}
+              onClick={() => setMessage(ex)}
+              className="text-xs bg-blue-50 text-blue-700 rounded-full px-3 py-1
+                         hover:bg-blue-100 transition"
+            >
+              Ejemplo {i + 1}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <button
+        onClick={handleSubmit}
+        disabled={loading || !message.trim()}
+        className="w-full bg-blue-800 hover:bg-blue-700 disabled:bg-gray-300
+                   text-white font-semibold rounded-xl py-3 transition
+                   flex items-center justify-center gap-2"
+      >
+        {loading ? (
+          <>
+            <span className="animate-spin text-lg">⏳</span>
+            Clasificando...
+          </>
+        ) : (
+          <>🔍 Clasificar mensaje</>
+        )}
+      </button>
+    </div>
+  );
+}

@@ -1,0 +1,159 @@
+"""
+main.py — Backend FastAPI
+=========================
+API REST para clasificación de spam en SMS.
+Endpoints: /predict, /explain, /health, /metrics
+
+ACIF104 - Aprendizaje de Máquinas | UNAB 2026
+"""
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from datetime import datetime
+import time, logging, json
+from model_loader import ModelLoader
+from shap_explainer import SHAPExplainer
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)s | %(message)s',
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler('../reports/api_predictions.log', encoding='utf-8'),
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# ── App ───────────────────────────────────────────────────────────────────────
+app = FastAPI(
+    title="SMS Spam Detector API",
+    description="Clasificación de mensajes SMS usando BiLSTM + SHAP | ACIF104 UNAB",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── Estado global ─────────────────────────────────────────────────────────────
+model_loader  = None
+shap_explainer = None
+STATS = {"total": 0, "spam": 0, "ham": 0, "latency_sum": 0.0}
+
+
+# ── Schemas ───────────────────────────────────────────────────────────────────
+class PredictRequest(BaseModel):
+    message: str
+
+    class Config:
+        json_schema_extra = {
+            "example": {"message": "Congratulations! You've won a FREE prize. Call now!"}
+        }
+
+
+class PredictResponse(BaseModel):
+    label:       str
+    probability: float
+    confidence:  float
+    latency_ms:  float
+    shap_values: list[dict]
+
+
+class MetricsResponse(BaseModel):
+    total_predictions: int
+    spam_count:        int
+    ham_count:         int
+    spam_ratio:        float
+    avg_latency_ms:    float
+
+
+# ── Startup ───────────────────────────────────────────────────────────────────
+@app.on_event("startup")
+async def startup_event():
+    global model_loader, shap_explainer
+    logger.info("Cargando modelos...")
+    model_loader   = ModelLoader()
+    shap_explainer = SHAPExplainer(model_loader)
+    logger.info("Modelos cargados exitosamente.")
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+@app.get("/health")
+async def health():
+    """Verificación de disponibilidad del servicio."""
+    return {
+        "status": "ok",
+        "timestamp": datetime.utcnow().isoformat(),
+        "model_loaded": model_loader is not None,
+    }
+
+
+@app.post("/predict", response_model=PredictResponse)
+async def predict(request: PredictRequest):
+    """
+    Clasifica un mensaje SMS como spam o ham.
+    Retorna la predicción, probabilidad y los 10 tokens SHAP más relevantes.
+    El texto del mensaje NO se almacena en logs (privacidad, RNF-04).
+    """
+    if not request.message or not request.message.strip():
+        raise HTTPException(status_code=422, detail="El mensaje no puede estar vacío.")
+
+    start = time.time()
+
+    # Predicción
+    label, probability = model_loader.predict(request.message)
+    confidence         = probability if label == 'spam' else 1 - probability
+
+    # SHAP
+    shap_vals = shap_explainer.explain(request.message)
+
+    latency_ms = round((time.time() - start) * 1000, 2)
+
+    # Stats (sin almacenar texto)
+    STATS['total']       += 1
+    STATS['spam']        += int(label == 'spam')
+    STATS['ham']         += int(label == 'ham')
+    STATS['latency_sum'] += latency_ms
+
+    # Log sin texto del mensaje (RNF-04, RNF-06)
+    logger.info(json.dumps({
+        "ts":          datetime.utcnow().isoformat(),
+        "label":       label,
+        "probability": round(probability, 4),
+        "latency_ms":  latency_ms,
+    }))
+
+    return PredictResponse(
+        label=label,
+        probability=round(probability, 4),
+        confidence=round(confidence, 4),
+        latency_ms=latency_ms,
+        shap_values=shap_vals,
+    )
+
+
+@app.get("/metrics", response_model=MetricsResponse)
+async def metrics():
+    """Estadísticas de uso del servicio (monitoreabilidad, RNF-06)."""
+    total = STATS['total']
+    return MetricsResponse(
+        total_predictions=total,
+        spam_count=STATS['spam'],
+        ham_count=STATS['ham'],
+        spam_ratio=round(STATS['spam'] / total, 4) if total > 0 else 0.0,
+        avg_latency_ms=round(STATS['latency_sum'] / total, 2) if total > 0 else 0.0,
+    )
+
+
+@app.get("/")
+async def root():
+    return {
+        "message": "SMS Spam Detector API",
+        "docs":    "/docs",
+        "health":  "/health",
+    }

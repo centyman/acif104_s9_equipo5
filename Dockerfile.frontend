@@ -1,0 +1,126 @@
+"""
+model_loader.py
+===============
+Carga y gestiona el modelo BiLSTM + tokenizador en memoria.
+Provee método predict() para inferencia en tiempo real.
+
+ACIF104 - Aprendizaje de Máquinas | UNAB 2026
+"""
+
+import os, re, pickle
+import numpy as np
+import torch
+import torch.nn as nn
+import joblib
+
+BASE_DIR  = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_DIR = os.path.join(BASE_DIR, 'models')
+
+VOCAB_SIZE = 10000
+EMBED_DIM  = 128
+LSTM_UNITS = 64
+DROPOUT    = 0.3
+MAX_LEN    = 100
+DEVICE     = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+class BiLSTMModel(nn.Module):
+    def __init__(self, vocab_size=VOCAB_SIZE, embed_dim=EMBED_DIM,
+                 lstm_units=LSTM_UNITS, dropout=DROPOUT):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.lstm      = nn.LSTM(embed_dim, lstm_units, batch_first=True,
+                                 bidirectional=True)
+        self.dropout   = nn.Dropout(dropout)
+        self.fc1       = nn.Linear(lstm_units * 2, 32)
+        self.fc2       = nn.Linear(32, 1)
+
+    def forward(self, x):
+        emb, _  = self.lstm(self.embedding(x))
+        pooled  = emb.mean(dim=1)
+        out     = torch.relu(self.fc1(self.dropout(pooled)))
+        return torch.sigmoid(self.fc2(out)).squeeze(1)
+
+
+def clean_text(text: str) -> str:
+    text = str(text).lower()
+    text = re.sub(r'http\S+|www\S+', ' URL ', text)
+    text = re.sub(r'\+?\d[\d\s\-]{7,}\d', ' PHONE ', text)
+    text = re.sub(r'[^\w\s]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+class ModelLoader:
+    """Carga BiLSTM como modelo principal y SVM como fallback."""
+
+    def __init__(self):
+        self.device    = DEVICE
+        self.tokenizer = None
+        self.bilstm    = None
+        self.svm       = None
+        self.tfidf     = None
+        self._load_models()
+
+    def _load_models(self):
+        # Tokenizador
+        tok_path = os.path.join(MODEL_DIR, 'tokenizer.pkl')
+        if os.path.exists(tok_path):
+            with open(tok_path, 'rb') as f:
+                self.tokenizer = pickle.load(f)
+
+        # BiLSTM
+        bilstm_path = os.path.join(MODEL_DIR, 'bilstm_smote.pt')
+        if os.path.exists(bilstm_path) and self.tokenizer:
+            self.bilstm = BiLSTMModel(vocab_size=len(self.tokenizer)).to(DEVICE)
+            self.bilstm.load_state_dict(
+                torch.load(bilstm_path, map_location=DEVICE)
+            )
+            self.bilstm.eval()
+
+        # SVM (fallback)
+        svm_path   = os.path.join(MODEL_DIR, 'svm_tfidf.joblib')
+        tfidf_path = os.path.join(MODEL_DIR, 'tfidf_vectorizer.joblib')
+        if os.path.exists(svm_path) and os.path.exists(tfidf_path):
+            self.svm   = joblib.load(svm_path)
+            self.tfidf = joblib.load(tfidf_path)
+
+        if not self.bilstm and not self.svm:
+            raise RuntimeError(
+                "No se encontró ningún modelo entrenado. "
+                "Ejecuta scripts/train_ml.py y scripts/train_dl.py primero."
+            )
+
+    def _encode(self, text: str):
+        tokens = [self.tokenizer.word2idx.get(w, 1)
+                  for w in text.lower().split()][:MAX_LEN]
+        tokens += [0] * (MAX_LEN - len(tokens))
+        return torch.tensor([tokens], dtype=torch.long).to(DEVICE)
+
+    def predict(self, raw_text: str) -> tuple[str, float]:
+        """Retorna (label, probability_spam)."""
+        clean = clean_text(raw_text)
+
+        if self.bilstm and self.tokenizer:
+            x = self._encode(clean)
+            with torch.no_grad():
+                prob = float(self.bilstm(x).cpu().item())
+        elif self.svm and self.tfidf:
+            x    = self.tfidf.transform([clean])
+            prob = float(self.svm.predict_proba(x)[0, 1])
+        else:
+            raise RuntimeError("Ningún modelo disponible.")
+
+        label = 'spam' if prob >= 0.5 else 'ham'
+        return label, prob
+
+    def get_tfidf_features(self, text: str):
+        """Para uso interno del explicador SHAP."""
+        if self.tfidf:
+            clean = clean_text(text)
+            return self.tfidf.transform([clean])
+        return None
+
+    @property
+    def active_model(self):
+        return 'bilstm' if self.bilstm else 'svm'
